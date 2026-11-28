@@ -8,6 +8,16 @@
 #include "HT_SSD1306Wire.h"
 #include "LoRaWan_APP.h"
 
+// The V4 has an external LoRa front-end (power amplifier + receive LNA).
+// Heltec's library only switches it on when a FEM type is chosen in
+// Tools -> "LoRa FEM Type". The default (USE_NONE_PA) leaves the amplifier
+// unpowered, which cripples range on both transmit and receive.
+//   V4.2 boards: USE_GC1109_PA     V4.3 boards: USE_KCT8103L_PA
+// For KCT8103L also set Tools -> "LoRa External FEM Receive Gain" = Enabled.
+#if defined(WIFI_LORA_32_V4) && !defined(USE_GC1109_PA) && !defined(USE_KCT8103L_PA)
+#error "Set Tools -> LoRa FEM Type to USE_GC1109_PA or USE_KCT8103L_PA (default leaves the V4 amplifier off = very short range)"
+#endif
+
 // GNSS wiring confirmed from the board's official GPSToUart example:
 // VGNSS_CTRL enables power to the GNSS connector, Serial1 is the UART
 // link to the L76K module (RX=33, TX=34).
@@ -27,7 +37,7 @@
 // hiker's unit, "AGAKBAY-TourGuide" for the tour guide's unit. The app
 // scans for the name matching its own user's role, so each phone
 // connects to the physically correct device instead of any nearby one.
-#define DEVICE_NAME "AGAKBAY-TourGuide"
+#define DEVICE_NAME "AGAKBAY-Hiker"
 
 // These UUIDs must match lib/services/heltec_ble_service.dart exactly, or
 // the app will never find the matching service/characteristics.
@@ -77,6 +87,13 @@
 #define SOS_RETRY_GAP_MIN_MS 2000
 #define SOS_RETRY_GAP_MAX_MS 4000
 #define DUPLICATE_WINDOW_MS 60000
+
+// Must be declared before the first function in this file: the Arduino IDE
+// auto-generates function prototypes and inserts them above the first
+// function, so a type used in a function signature (startBuzz) has to
+// exist by then or compilation fails with "'BuzzPriority' has not been
+// declared".
+enum BuzzPriority { BUZZ_NONE = 0, BUZZ_INFO = 1, BUZZ_SOS = 2 };
 
 static SSD1306Wire display(0x3c, 500000, SDA_OLED, SCL_OLED, GEOMETRY_128_64, RST_OLED);
 
@@ -183,7 +200,7 @@ void VextOn() {
 // whole loop with the radio asleep — the guide's board was deaf to any
 // other LoRa packet (e.g. a second hiker's SOS) the entire time. Now a
 // pattern is started here and stepped from loop() by updateBuzzer().
-enum BuzzPriority { BUZZ_NONE = 0, BUZZ_INFO = 1, BUZZ_SOS = 2 };
+// (BuzzPriority itself is declared near the top of the file — see there.)
 int buzzerPulsesLeft = 0;
 unsigned long buzzerOnMs = 0;
 unsigned long buzzerOffMs = 0;
@@ -524,6 +541,20 @@ class StopAckCallbacks : public BLECharacteristicCallbacks {
 // between listening (RADIO_RX, the normal resting state) and a brief
 // transmit window only when an SOS is actually pending.
 
+// Every return to listening goes through here. Heltec's library drives the
+// V4's GC1109 front-end into transmit mode (PA_TX_EN, GPIO46, HIGH) in
+// RadioSend() but never drives it back LOW for receive — so after a board
+// had sent even one packet, it kept listening through the PA's transmit
+// path with the receive LNA bypassed, badly hurting receive range.
+#define GC1109_PA_TX_EN_PIN 46
+void startLoraRx() {
+#if defined(USE_GC1109_PA)
+  pinMode(GC1109_PA_TX_EN_PIN, OUTPUT);
+  digitalWrite(GC1109_PA_TX_EN_PIN, LOW);
+#endif
+  Radio.Rx(RX_TIMEOUT_VALUE);
+}
+
 // The next SOS repeat waits a random gap counted from when this send
 // finished, so two boards repeating at once drift apart instead of
 // colliding on every attempt.
@@ -538,7 +569,7 @@ void onLoraTxDone() {
   Serial.println("LoRa: packet sent.");
   scheduleNextSosRepeat();
   radioState = RADIO_RX;
-  Radio.Rx(RX_TIMEOUT_VALUE);
+  startLoraRx();
 }
 
 void onLoraTxTimeout() {
@@ -548,7 +579,7 @@ void onLoraTxTimeout() {
   Radio.Sleep();
   scheduleNextSosRepeat();
   radioState = RADIO_RX;
-  Radio.Rx(RX_TIMEOUT_VALUE);
+  startLoraRx();
 }
 
 // Wire format from a neighbor board:
@@ -666,17 +697,17 @@ void onLoraRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) {
   loraRxBuffer[len] = '\0';
   handleReceivedLoraPacket(String(loraRxBuffer), rssi);
   radioState = RADIO_RX;
-  Radio.Rx(RX_TIMEOUT_VALUE);
+  startLoraRx();
 }
 
 void onLoraRxTimeout() {
   radioState = RADIO_RX;
-  Radio.Rx(RX_TIMEOUT_VALUE);
+  startLoraRx();
 }
 
 void onLoraRxError() {
   radioState = RADIO_RX;
-  Radio.Rx(RX_TIMEOUT_VALUE);
+  startLoraRx();
 }
 
 // Phone writes "H|guideName|mountainName" (hiker) or "G|mountainName|
@@ -797,7 +828,7 @@ void setupLora() {
                      0, true, 0, 0, LORA_IQ_INVERSION_ON, true);
 
   radioState = RADIO_RX;
-  Radio.Rx(RX_TIMEOUT_VALUE);
+  startLoraRx();
 }
 
 void setup() {
@@ -822,6 +853,30 @@ void setup() {
   Serial.println("[boot] BLE ready");
   setupLora();
   Serial.println("[boot] LoRa ready");
+
+  // Range diagnostic: shows which LoRa front-end this firmware was built
+  // with, so a board flashed with the wrong Tools -> "LoRa FEM Type" is
+  // obvious at a glance instead of only showing up as short range.
+#if defined(USE_GC1109_PA)
+  const char *femType = "FEM: GC1109";
+#elif defined(USE_KCT8103L_PA)
+  const char *femType = "FEM: KCT8103L";
+#else
+  const char *femType = "FEM: NONE (bad!)";
+#endif
+  Serial.printf("[boot] %s, %d MHz, SF%d, %d dBm\n", femType,
+                (int)(RF_FREQUENCY / 1000000), LORA_SPREADING_FACTOR,
+                TX_OUTPUT_POWER);
+  display.clear();
+  display.setFont(ArialMT_Plain_10);
+  display.drawString(0, 0, "AGAKBAY LoRa");
+  display.drawString(0, 16, femType);
+  display.drawString(0, 32, String(RF_FREQUENCY / 1000000) + " MHz  SF" +
+                                String(LORA_SPREADING_FACTOR));
+  display.drawString(0, 48, String(TX_OUTPUT_POWER) + " dBm");
+  display.display();
+  delay(3000);
+
   updateDisplay();
   Serial.println("AGAKBAY Heltec ready, advertising as " DEVICE_NAME);
 }
