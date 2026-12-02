@@ -378,7 +378,10 @@ class HikeRoomService {
     required List<HikeRoomRoutePoint> routePoints,
   }) async {
     final user = _user;
-    final profile = await getCurrentUserProfile();
+    final profile = await _roomCreationStep(
+      'reading your profile',
+      getCurrentUserProfile,
+    );
     if (accountTypeFromProfile(profile) != 'tour_guide') {
       throw StateError('Only Tour Guide accounts can create rooms.');
     }
@@ -398,7 +401,10 @@ class HikeRoomService {
         'Select a mapped trail route before creating a room.',
       );
     }
-    final code = await _generateUniqueCode();
+    final code = await _roomCreationStep(
+      'checking the room code',
+      _generateUniqueCode,
+    );
     final roomRef = _firestore.collection('hike_rooms').doc();
     final guideName = displayName(profile);
     final batch = _firestore.batch();
@@ -406,7 +412,10 @@ class HikeRoomService {
       'roomCode': code,
       'mountainName': cleanMountain,
       'barangayId': barangayId,
-      'barangayName': barangayName.trim(),
+      // Sent exactly as stored in barangays/{id}: the create rule compares
+      // it to that document's `name` byte-for-byte, so trimming here would
+      // deny any barangay whose stored name has stray spaces.
+      'barangayName': barangayName,
       'mountainPlaceId': mountainPlaceId,
       'mountainLatitude': mountainLatitude,
       'mountainLongitude': mountainLongitude,
@@ -440,12 +449,44 @@ class HikeRoomService {
       // Firestore rules permitting the room, guide participant, and profile
       // pointer writes as one batch.
       throw StateError(
-        'Firestore denied room creation. Check that the selected barangay '
-        'is active and that the latest firestore.rules have been deployed.',
+        'Firestore denied saving the room (barangay "$barangayName", '
+        '${await _authSummary()}). Check that the selected barangay is '
+        'active in the Barangay Directory.',
       );
     }
-    final snapshot = await roomRef.get();
+    final snapshot = await _roomCreationStep(
+      'opening the new room',
+      roomRef.get,
+    );
     return HikeRoom.fromSnapshot(snapshot);
+  }
+
+  /// Runs one Firestore step of room creation and, if it is denied, says
+  /// which step and which account state caused it instead of the bare
+  /// "[cloud_firestore/permission-denied]" message.
+  Future<T> _roomCreationStep<T>(
+    String step,
+    Future<T> Function() action,
+  ) async {
+    try {
+      return await action();
+    } on FirebaseException catch (error) {
+      if (error.code != 'permission-denied') rethrow;
+      throw StateError(
+        'Room creation was denied while $step (${await _authSummary()}).',
+      );
+    }
+  }
+
+  Future<String> _authSummary() async {
+    try {
+      final token = await _user.getIdTokenResult(true);
+      final claims = token.claims ?? const <String, dynamic>{};
+      final role = claims['adminRole'] ?? 'none';
+      return 'admin claim: ${claims['admin'] ?? false}, admin role: $role';
+    } catch (_) {
+      return 'could not read sign-in token';
+    }
   }
 
   Future<HikeRoom> joinRoom(String code) async {
