@@ -5447,63 +5447,80 @@ class _DashboardScreenState extends State<DashboardScreen> {
       selectedRoute,
       communityTrail,
     );
+    if (!mounted) return;
     if (routePoints.length < 2) {
-      _showDashboardSnackBar(
-        'This mountain needs a mapped trail route before a room can be created.',
+      await _showRoomBlockedDialog(
+        icon: Icons.route_outlined,
+        title: 'No trail route yet',
+        message:
+            'This mountain needs a mapped trail route before a room can be '
+            'created. Record the trail or wait for a verified community '
+            'route, then try again.',
       );
       return;
     }
-    final QuerySnapshot<Map<String, dynamic>> barangays;
+
+    // The room's barangay comes from the guide's own profile (assigned by the
+    // Tourism Admin), so the guide is never asked to pick one.
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final String barangayId;
+    final String barangayName;
     try {
-      barangays = await FirebaseFirestore.instance
-          .collection('barangays')
-          .where('active', isEqualTo: true)
+      final profile = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
           .get();
+      final assignedId = profile.data()?['barangayId']?.toString().trim() ?? '';
+      if (assignedId.isEmpty) {
+        if (!mounted) return;
+        await _showRoomBlockedDialog(
+          icon: Icons.location_city_outlined,
+          title: 'No barangay assigned',
+          message:
+              'Your tour guide account is not assigned to a barangay yet. '
+              'Ask the Tourism Admin to assign you before creating a room.',
+        );
+        return;
+      }
+      final barangay = await FirebaseFirestore.instance
+          .collection('barangays')
+          .doc(assignedId)
+          .get();
+      final barangayData = barangay.data();
+      if (!barangay.exists || barangayData?['active'] != true) {
+        if (!mounted) return;
+        await _showRoomBlockedDialog(
+          icon: Icons.location_city_outlined,
+          title: 'Barangay not active',
+          message:
+              'The barangay assigned to your account is no longer active. '
+              'Ask the Tourism Admin to update your assignment.',
+        );
+        return;
+      }
+      barangayId = barangay.id;
+      // Use the directory's current name: the rules check it matches exactly.
+      barangayName = barangayData?['name']?.toString() ?? '';
     } on FirebaseException catch (error) {
       if (!mounted) return;
-      _showDashboardSnackBar(
-        error.code == 'permission-denied'
-            ? 'Room creation was denied while loading the barangay list. '
+      await _showRoomBlockedDialog(
+        icon: Icons.error_outline,
+        title: 'Could not create room',
+        message: error.code == 'permission-denied'
+            ? 'Room creation was denied while loading your barangay. '
                   'If every screen shows permission errors, check Firebase '
                   'App Check enforcement for this build.'
-            : 'Could not load the barangay list: ${error.message}',
+            : 'Could not load your barangay: ${error.message}',
       );
       return;
     }
     if (!mounted) return;
-    if (barangays.docs.isEmpty) {
-      _showDashboardSnackBar('The Tourism Admin must add barangays to the directory before hike rooms can be created.');
-      return;
-    }
-    final selectedBarangay = await showDialog<QueryDocumentSnapshot<Map<String, dynamic>>>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Choose hike barangay'),
-        content: SizedBox(
-          width: 420,
-          height: 400,
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              for (final barangay in barangays.docs)
-                ListTile(
-                  title: Text(barangay.data()['name']?.toString() ?? 'Barangay'),
-                  subtitle: Text('${barangay.data()['municipality'] ?? ''}, ${barangay.data()['province'] ?? ''}'),
-                  onTap: () => Navigator.of(dialogContext).pop(barangay),
-                ),
-            ],
-          ),
-        ),
-        actions: [TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Cancel'))],
-      ),
-    );
-    if (selectedBarangay == null || !mounted) return;
-    final barangayData = selectedBarangay.data();
     try {
       await _hikeRoomService.createRoom(
         mountainName: _canonicalDavaoMountainName(trail.name),
-        barangayId: selectedBarangay.id,
-        barangayName: barangayData['name']?.toString() ?? '',
+        barangayId: barangayId,
+        barangayName: barangayName,
         mountainPlaceId: trail.placeId,
         mountainLatitude: trail.location.latitude,
         mountainLongitude: trail.location.longitude,
@@ -5526,13 +5543,44 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ),
       );
     } catch (error) {
-      _showDashboardSnackBar(
-        error
+      if (!mounted) return;
+      await _showRoomBlockedDialog(
+        icon: Icons.error_outline,
+        title: 'Could not create room',
+        message: error
             .toString()
             .replaceFirst('Bad state: ', '')
             .replaceFirst('Invalid argument(s): ', ''),
       );
     }
+  }
+
+  // Room-creation problems are shown as a dialog, not a SnackBar: the
+  // mountain details sheet covers the bottom of the screen, so a SnackBar
+  // would only be visible after swiping the sheet down.
+  Future<void> _showRoomBlockedDialog({
+    required IconData icon,
+    required String title,
+    required String message,
+  }) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: Icon(icon, size: 40, color: const Color(0xFF7A0E0E)),
+        title: Text(title, textAlign: TextAlign.center),
+        content: Text(message, textAlign: TextAlign.center),
+        actionsAlignment: MainAxisAlignment.center,
+        actions: [
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF7A0E0E),
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _startHikingFromRoom(HikeRoom room) async {
