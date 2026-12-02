@@ -5453,10 +5453,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
       );
       return;
     }
-    final barangays = await FirebaseFirestore.instance
-        .collection('barangays')
-        .where('active', isEqualTo: true)
-        .get();
+    final QuerySnapshot<Map<String, dynamic>> barangays;
+    try {
+      barangays = await FirebaseFirestore.instance
+          .collection('barangays')
+          .where('active', isEqualTo: true)
+          .get();
+    } on FirebaseException catch (error) {
+      if (!mounted) return;
+      _showDashboardSnackBar(
+        error.code == 'permission-denied'
+            ? 'Room creation was denied while loading the barangay list. '
+                  'If every screen shows permission errors, check Firebase '
+                  'App Check enforcement for this build.'
+            : 'Could not load the barangay list: ${error.message}',
+      );
+      return;
+    }
     if (!mounted) return;
     if (barangays.docs.isEmpty) {
       _showDashboardSnackBar('The Tourism Admin must add barangays to the directory before hike rooms can be created.');
