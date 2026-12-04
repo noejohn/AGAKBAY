@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:tunga/services/sos_alert_dedup.dart';
 
 /// Talks BLE to a paired Heltec WiFi LoRa 32 unit running the AGAKBAY
 /// firmware (see firmware/agakbay_heltec/agakbay_heltec.ino). The UUIDs
@@ -56,6 +57,27 @@ class HeltecBleService extends ChangeNotifier {
   static final Guid _stopAckRelayCharUuid = Guid(
     'd64d4a5c-8ad6-4b71-9f1a-3e6c9f2b0009',
   );
+  // The phone keeps its own device up to date with "N|<name>" and
+  // "L|<lat>|<lng>", so an SOS from the device's physical button goes out
+  // over LoRa right away with the real name and the phone's GPS.
+  static final Guid _phoneInfoCharUuid = Guid(
+    'd64d4a5c-8ad6-4b71-9f1a-3e6c9f2b000a',
+  );
+  // Guide side: an SOS that reached this phone over the internet, written
+  // to the device so it beeps and shows it the same as a LoRa SOS. The
+  // device never re-broadcasts it over LoRa.
+  static final Guid _sosAlertCharUuid = Guid(
+    'd64d4a5c-8ad6-4b71-9f1a-3e6c9f2b000b',
+  );
+  // Notified when the device's physical SOS button is pressed, so the
+  // phone also sends that SOS over the internet.
+  static final Guid _sosButtonCharUuid = Guid(
+    'd64d4a5c-8ad6-4b71-9f1a-3e6c9f2b000c',
+  );
+
+  /// The reason sent with an SOS from the device's physical button. The
+  /// firmware uses the same text, so both copies of it match.
+  static const String buttonSosReason = 'SOS button';
 
   BluetoothDevice? _device;
   String? _lastDeviceId;
@@ -64,6 +86,9 @@ class HeltecBleService extends ChangeNotifier {
   BluetoothCharacteristic? _stopChar;
   BluetoothCharacteristic? _stopAckChar;
   BluetoothCharacteristic? _hikeInfoChar;
+  BluetoothCharacteristic? _phoneInfoChar;
+  BluetoothCharacteristic? _sosAlertChar;
+  StreamSubscription<List<int>>? _sosButtonSub;
   StreamSubscription<BluetoothConnectionState>? _connectionSub;
   StreamSubscription<List<int>>? _locationSub;
   StreamSubscription<List<int>>? _sosRelaySub;
@@ -87,6 +112,24 @@ class HeltecBleService extends ChangeNotifier {
   double? _lastRelayLatitude;
   double? _lastRelayLongitude;
   DateTime? _lastRelayAt;
+  // True when the last relayed SOS is the LoRa copy of an SOS that
+  // already alerted over the internet (see SosAlertDedup).
+  bool _lastRelayAlreadyAlerted = false;
+
+  // What this phone last told its device about itself (see
+  // [updateOwnerName] / [updatePhoneLocation]) — re-sent on reconnect.
+  String? _ownerName;
+  double? _phoneLatitude;
+  double? _phoneLongitude;
+  DateTime? _phoneLocationSentAt;
+  static const Duration _phoneLocationInterval = Duration(seconds: 20);
+
+  // Screens that can send an SOS over the internet when the device's
+  // physical button is pressed. The newest (top-most screen) goes first;
+  // a handler returns false to pass it to the next one.
+  final List<bool Function()> _buttonSosHandlers = <bool Function()>[];
+  DateTime? _lastButtonSosAt;
+  DateTime? get lastButtonSosAt => _lastButtonSosAt;
 
   bool get isConnected =>
       _connectionState == BluetoothConnectionState.connected;
@@ -107,6 +150,25 @@ class HeltecBleService extends ChangeNotifier {
   double? get lastRelayLatitude => _lastRelayLatitude;
   double? get lastRelayLongitude => _lastRelayLongitude;
   DateTime? get lastRelayAt => _lastRelayAt;
+  bool get lastRelayAlreadyAlerted => _lastRelayAlreadyAlerted;
+  // The guide tapped Acknowledge for the last relayed SOS: its map pin goes
+  // away. A new SOS arriving resets this.
+  bool _lastRelayAcknowledged = false;
+  bool get lastRelayAcknowledged => _lastRelayAcknowledged;
+
+  /// Marks the last relayed SOS as handled by the guide (removes its pin).
+  /// With [senderName], only if that SOS came from them — used when the
+  /// internet copy of the same SOS is acknowledged.
+  void acknowledgeRelaySos({String? senderName}) {
+    final current = _lastRelaySenderName;
+    if (current == null || _lastRelayAcknowledged) return;
+    if (senderName != null &&
+        current.trim().toLowerCase() != senderName.trim().toLowerCase()) {
+      return;
+    }
+    _lastRelayAcknowledged = true;
+    notifyListeners();
+  }
 
   // The most recent "I Can't Continue" relayed to this board over LoRa —
   // same no-internet-involved path as the SOS relay above.
@@ -240,8 +302,28 @@ class HeltecBleService extends ChangeNotifier {
         _stopAckRelaySub = characteristic.lastValueStream.listen(
           _onStopAckRelayData,
         );
+      } else if (characteristic.uuid == _phoneInfoCharUuid) {
+        _phoneInfoChar = characteristic;
+      } else if (characteristic.uuid == _sosAlertCharUuid) {
+        _sosAlertChar = characteristic;
+      } else if (characteristic.uuid == _sosButtonCharUuid) {
+        await characteristic.setNotifyValue(true);
+        // onValueReceived, not lastValueStream: lastValueStream replays the
+        // last cached value when listened to, which after a reconnect would
+        // look like a fresh button press and send a second SOS.
+        _sosButtonSub = characteristic.onValueReceived.listen(
+          _onSosButtonData,
+        );
       }
     }
+
+    // A freshly (re)connected device knows nothing about this phone yet.
+    final name = _ownerName;
+    if (name != null) unawaited(_writePhoneInfo('N|$name'));
+    _phoneLocationSentAt = null;
+    final lat = _phoneLatitude;
+    final lng = _phoneLongitude;
+    if (lat != null && lng != null) updatePhoneLocation(lat, lng);
   }
 
   void _onConnectionStateChanged(BluetoothConnectionState state) {
@@ -251,10 +333,13 @@ class HeltecBleService extends ChangeNotifier {
       _stopChar = null;
       _stopAckChar = null;
       _hikeInfoChar = null;
+      _phoneInfoChar = null;
+      _sosAlertChar = null;
       unawaited(_locationSub?.cancel());
       unawaited(_sosRelaySub?.cancel());
       unawaited(_stopRelaySub?.cancel());
       unawaited(_stopAckRelaySub?.cancel());
+      unawaited(_sosButtonSub?.cancel());
     }
     notifyListeners();
   }
@@ -296,7 +381,100 @@ class HeltecBleService extends ChangeNotifier {
     _lastRelayLatitude = lat;
     _lastRelayLongitude = lon;
     _lastRelayAt = DateTime.now();
+    _lastRelayAcknowledged = false;
+    _lastRelayAlreadyAlerted = !SosAlertDedup.instance.claimLora(parts[0]);
     notifyListeners();
+  }
+
+  /// Firmware notifies `BTN|count` when the device's physical SOS button
+  /// is pressed. The device has already sent it over LoRa; this lets the
+  /// phone send it over the internet too.
+  void _onSosButtonData(List<int> bytes) {
+    if (bytes.isEmpty) return;
+    _lastButtonSosAt = DateTime.now();
+    for (final handler in _buttonSosHandlers.reversed.toList()) {
+      if (handler()) break;
+    }
+    notifyListeners();
+  }
+
+  /// Registers a screen that can send the device button's SOS over the
+  /// internet. Return false from [handler] to let an older screen take it.
+  void addButtonSosHandler(bool Function() handler) {
+    _buttonSosHandlers.add(handler);
+  }
+
+  void removeButtonSosHandler(bool Function() handler) {
+    _buttonSosHandlers.remove(handler);
+  }
+
+  /// Tells the device this phone's user's name, used when its physical SOS
+  /// button is pressed.
+  void updateOwnerName(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty || trimmed == _ownerName) return;
+    _ownerName = trimmed;
+    unawaited(_writePhoneInfo('N|$trimmed'));
+  }
+
+  /// Gives the device the phone's latest GPS position (at most every 20
+  /// seconds), so an SOS from its physical button carries a location even
+  /// though the device's own GPS module is unreliable.
+  void updatePhoneLocation(double latitude, double longitude) {
+    _phoneLatitude = latitude;
+    _phoneLongitude = longitude;
+    final sentAt = _phoneLocationSentAt;
+    if (sentAt != null &&
+        DateTime.now().difference(sentAt) < _phoneLocationInterval) {
+      return;
+    }
+    if (_phoneInfoChar == null) return;
+    _phoneLocationSentAt = DateTime.now();
+    unawaited(
+      _writePhoneInfo(
+        'L|${latitude.toStringAsFixed(6)}|${longitude.toStringAsFixed(6)}',
+      ),
+    );
+  }
+
+  Future<bool> _writePhoneInfo(String payload) async {
+    final characteristic = _phoneInfoChar;
+    if (characteristic == null) return false;
+    try {
+      await characteristic.write(utf8.encode(payload), withoutResponse: false);
+      return true;
+    } catch (error) {
+      debugPrint('Could not update device with phone info: $error');
+      return false;
+    }
+  }
+
+  /// Guide side: makes the device beep and show an SOS that reached this
+  /// phone over the internet, the same way it shows one heard over LoRa.
+  /// The device does not send it out over LoRa again.
+  Future<bool> sendSosAlert({
+    required String hikerName,
+    required String? reason,
+    double? latitude,
+    double? longitude,
+  }) async {
+    final characteristic = _sosAlertChar;
+    if (characteristic == null) return false;
+    final hasFix = latitude != null && longitude != null;
+    try {
+      await characteristic.write(
+        utf8.encode(
+          'ALERT|$hikerName|${hasFix ? 1 : 0}|'
+          '${(latitude ?? 0).toStringAsFixed(6)}|'
+          '${(longitude ?? 0).toStringAsFixed(6)}|${reason ?? ''}',
+        ),
+        withoutResponse: false,
+      );
+      return true;
+    } catch (error) {
+      debugPrint('Could not forward SOS alert to the device: $error');
+      return false;
+    }
   }
 
   /// Firmware sends "hikerName|reason" the moment this board receives an
@@ -448,6 +626,7 @@ class HeltecBleService extends ChangeNotifier {
     await _sosRelaySub?.cancel();
     await _stopRelaySub?.cancel();
     await _stopAckRelaySub?.cancel();
+    await _sosButtonSub?.cancel();
     await _connectionSub?.cancel();
     await _device?.disconnect();
     _device = null;
@@ -455,6 +634,8 @@ class HeltecBleService extends ChangeNotifier {
     _stopChar = null;
     _stopAckChar = null;
     _hikeInfoChar = null;
+    _phoneInfoChar = null;
+    _sosAlertChar = null;
     _connectionState = BluetoothConnectionState.disconnected;
     notifyListeners();
   }

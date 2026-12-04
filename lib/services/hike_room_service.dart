@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:firebase_auth/firebase_auth.dart';
 
 enum HikeRoomStatus { waiting, active, ended }
@@ -605,13 +606,61 @@ class HikeRoomService {
     timestampField: 'startedAt',
   );
 
+  // Error codes that mean the request (or its reply) was lost on the way —
+  // a dropped mobile connection or a busy/cold Cloud Run instance (HTTP
+  // 503, shown to the guide as a bare "UNAVAILABLE"). endHikeRoom is safe to
+  // re-run, so these are retried instead of surfaced.
+  static const Set<String> _retryableFunctionCodes = {
+    'unavailable',
+    'internal',
+    'deadline-exceeded',
+    'unknown',
+    'aborted',
+  };
+
   Future<void> endRoom(String roomId) async {
+    const maxAttempts = 3;
+    final callable = _functions.httpsCallable(
+      'endHikeRoom',
+      options: HttpsCallableOptions(timeout: const Duration(seconds: 30)),
+    );
+    for (var attempt = 1; ; attempt++) {
+      try {
+        await callable.call({'roomId': roomId});
+        return;
+      } on FirebaseFunctionsException catch (error) {
+        debugPrint(
+          'endHikeRoom attempt $attempt failed: code=${error.code} '
+          'message=${error.message} details=${error.details}',
+        );
+        // The server may have finished ending the room even though its reply
+        // never reached this phone — if so, that's a success.
+        if (await _roomHasEnded(roomId)) return;
+        final retryable = _retryableFunctionCodes.contains(error.code);
+        if (!retryable) {
+          throw StateError(error.message ?? 'Could not end the hike room.');
+        }
+        if (attempt >= maxAttempts) {
+          throw StateError(
+            'Could not reach the server to end the room. Check your '
+            'internet connection and tap End Hike Room again. '
+            '(${error.code})',
+          );
+        }
+        await Future<void>.delayed(Duration(seconds: attempt * 2));
+      }
+    }
+  }
+
+  Future<bool> _roomHasEnded(String roomId) async {
     try {
-      await _functions.httpsCallable('endHikeRoom').call({
-        'roomId': roomId,
-      });
-    } on FirebaseFunctionsException catch (error) {
-      throw StateError(error.message ?? 'Could not end the hike room.');
+      final snapshot = await _roomRef(
+        roomId,
+      ).get(const GetOptions(source: Source.server));
+      return !snapshot.exists ||
+          HikeRoom.fromSnapshot(snapshot).status == HikeRoomStatus.ended;
+    } catch (_) {
+      return false;
     }
   }
 

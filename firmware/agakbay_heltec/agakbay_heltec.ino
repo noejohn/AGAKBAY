@@ -7,6 +7,7 @@
 #include <Wire.h>
 #include "HT_SSD1306Wire.h"
 #include "LoRaWan_APP.h"
+#include <Preferences.h>
 
 // The V4 has an external LoRa front-end (power amplifier + receive LNA).
 // Heltec's library only switches it on when a FEM type is chosen in
@@ -37,7 +38,7 @@
 // hiker's unit, "AGAKBAY-TourGuide" for the tour guide's unit. The app
 // scans for the name matching its own user's role, so each phone
 // connects to the physically correct device instead of any nearby one.
-#define DEVICE_NAME "AGAKBAY-Hiker"
+#define DEVICE_NAME "AGAKBAY-TourGuide"
 
 // These UUIDs must match lib/services/heltec_ble_service.dart exactly, or
 // the app will never find the matching service/characteristics.
@@ -60,6 +61,22 @@
 // hiker learns their guide saw the message even with zero signal.
 #define STOP_ACK_CHAR_UUID "d64d4a5c-8ad6-4b71-9f1a-3e6c9f2b0008"
 #define STOP_ACK_RELAY_CHAR_UUID "d64d4a5c-8ad6-4b71-9f1a-3e6c9f2b0009"
+// The phone keeps this board up to date with "N|<name>" (its user's name)
+// and "L|<lat>|<lng>" (its GPS), so a press of the physical SOS button goes
+// out over LoRa at once with the real name and a location.
+#define PHONE_INFO_CHAR_UUID "d64d4a5c-8ad6-4b71-9f1a-3e6c9f2b000a"
+// Guide side: the phone writes "ALERT|<name>|<hasFix>|<lat>|<lng>|<reason>"
+// for an SOS that reached it over the INTERNET, so this board beeps and
+// shows it like a LoRa SOS. Never re-sent over LoRa.
+#define SOS_ALERT_CHAR_UUID "d64d4a5c-8ad6-4b71-9f1a-3e6c9f2b000b"
+// Notifies "BTN|<count>" to the phone when the physical SOS button is
+// pressed, so the phone also sends that SOS over the internet.
+#define SOS_BUTTON_CHAR_UUID "d64d4a5c-8ad6-4b71-9f1a-3e6c9f2b000c"
+// Must match HeltecBleService.buttonSosReason in the app, so the internet
+// and LoRa copies of a button SOS carry the same reason.
+#define BUTTON_SOS_REASON "SOS button"
+// The phone's GPS is only used for a button SOS while it's this fresh.
+#define PHONE_LOCATION_MAX_AGE_MS 600000
 
 // Confirmed working over the air in the standalone LoRa ping-pong test
 // (firmware/agakbay_heltec_lora_test) — keep this in sync with whatever
@@ -94,6 +111,8 @@
 // exist by then or compilation fails with "'BuzzPriority' has not been
 // declared".
 enum BuzzPriority { BUZZ_NONE = 0, BUZZ_INFO = 1, BUZZ_SOS = 2 };
+// Which path an SOS reached this board by — see isCrossPathDuplicate().
+enum SosSource { SOS_FROM_NONE, SOS_FROM_LORA, SOS_FROM_PHONE };
 
 static SSD1306Wire display(0x3c, 500000, SDA_OLED, SCL_OLED, GEOMETRY_128_64, RST_OLED);
 
@@ -102,6 +121,7 @@ BLECharacteristic *locationCharacteristic;
 BLECharacteristic *sosRelayCharacteristic;
 BLECharacteristic *stopRelayCharacteristic;
 BLECharacteristic *stopAckRelayCharacteristic;
+BLECharacteristic *sosButtonCharacteristic;
 bool deviceConnected = false;
 unsigned long lastNotifyMs = 0;
 const unsigned long notifyIntervalMs = 5000;
@@ -167,6 +187,45 @@ const unsigned long sosBannerDurationMs = 30000;
 bool sosButtonWasPressed = false;
 unsigned long sosButtonLastChangedMs = 0;
 const unsigned long sosButtonDebounceMs = 40;
+unsigned long sosButtonPressCount = 0;
+
+// From the connected phone (see PhoneInfoCallbacks). Kept after the phone
+// disconnects, so the button still sends the last known name and spot.
+// Also saved to flash (see savePhoneInfoIfNeeded), so a restart or battery
+// swap doesn't wipe them — the onboard GPS is broken, so without this a
+// button SOS would go out as "Hiker" with no location.
+String ownerName = "";
+bool hasPhoneLocation = false;
+double phoneLat = 0;
+double phoneLng = 0;
+unsigned long phoneLocationAtMs = 0;
+// True only for a location received since boot (millis() restarts at 0, so
+// a location loaded from flash has no meaningful age).
+bool phoneLocationFromThisBoot = false;
+Preferences phoneInfoStore;
+volatile bool ownerNameDirty = false;
+volatile bool phoneLocationDirty = false;
+unsigned long phoneLocationSavedAtMs = 0;
+// The phone sends a location every ~20 s; flash only needs it now and then.
+const unsigned long phoneLocationSaveIntervalMs = 120000;
+
+// --- Internet SOS forwarded by the guide's phone (see SosAlertCallbacks) ---
+volatile bool alertPending = false;
+String pendingAlertName = "";
+String pendingAlertReason = "";
+bool pendingAlertHasFix = false;
+double pendingAlertLat = 0;
+double pendingAlertLng = 0;
+
+// The same SOS can reach this board twice: once over LoRa and once from the
+// phone (it came over the internet too). The second copy is dropped. Each
+// copy pairs with at most one copy from the other path, so a separate SOS
+// from the same hiker later still alerts. (SosSource is declared near the
+// top of the file, next to BuzzPriority, for the same reason.)
+String lastSosAlertName = "";
+SosSource lastSosAlertSource = SOS_FROM_NONE;
+unsigned long lastSosAlertMs = 0;
+#define CROSS_PATH_DUPLICATE_WINDOW_MS 120000
 
 // --- "I Can't Continue" relay state ---
 // Same send/receive plumbing as SOS above, kept as its own set of
@@ -287,19 +346,92 @@ void drawBatteryPercent() {
   display.setTextAlignment(TEXT_ALIGN_LEFT);
 }
 
-// A BOOT-button press sends an SOS directly over LoRa.
+// A press of the physical SOS button: goes out over LoRa right away, and
+// the connected phone (if any) is told so it also sends it over the
+// internet. Name and location come from the phone's last update, since the
+// onboard GPS module is unreliable; the onboard GPS is only a fallback.
 void queueButtonSos() {
   if (sosPending) return;
-  pendingSosName = "Hiker";
-  pendingSosHasFix = gps.location.isValid();
-  pendingSosLat = pendingSosHasFix ? gps.location.lat() : 0;
-  pendingSosLng = pendingSosHasFix ? gps.location.lng() : 0;
-  pendingSosReason = "Manual button";
+  pendingSosName = ownerName.length() > 0 ? ownerName : String("Hiker");
+  bool phoneLocationFresh =
+      hasPhoneLocation && phoneLocationFromThisBoot &&
+      millis() - phoneLocationAtMs < PHONE_LOCATION_MAX_AGE_MS;
+  if (phoneLocationFresh) {
+    pendingSosHasFix = true;
+    pendingSosLat = phoneLat;
+    pendingSosLng = phoneLng;
+  } else if (gps.location.isValid()) {
+    pendingSosHasFix = true;
+    pendingSosLat = gps.location.lat();
+    pendingSosLng = gps.location.lng();
+  } else if (hasPhoneLocation) {
+    // Older (or from before a restart), but in an emergency the last known
+    // spot is far better than none.
+    pendingSosHasFix = true;
+    pendingSosLat = phoneLat;
+    pendingSosLng = phoneLng;
+  } else {
+    pendingSosHasFix = false;
+    pendingSosLat = 0;
+    pendingSosLng = 0;
+  }
+  pendingSosReason = BUTTON_SOS_REASON;
   sosPending = true;
-  Serial.printf("SOS triggered by BOOT button: fix=%s at %.6f,%.6f\n",
-                pendingSosHasFix ? "yes" : "NO", pendingSosLat, pendingSosLng);
+  Serial.printf("SOS triggered by button: %s, fix=%s at %.6f,%.6f\n",
+                pendingSosName.c_str(), pendingSosHasFix ? "yes" : "NO",
+                pendingSosLat, pendingSosLng);
+
+  if (deviceConnected) {
+    sosButtonPressCount++;
+    String payload = "BTN|" + String(sosButtonPressCount);
+    sosButtonCharacteristic->setValue((uint8_t *)payload.c_str(), payload.length());
+    sosButtonCharacteristic->notify();
+  }
+
   // Brief feedback that works even when no phone is connected.
   startBuzz(3, 100, 100, BUZZ_INFO);
+}
+
+// True when this SOS is the second copy of one that already alerted by the
+// other path (LoRa vs. the phone's internet copy) — see lastSosAlertName.
+bool isCrossPathDuplicate(const String &name, SosSource source) {
+  bool duplicate = lastSosAlertSource != SOS_FROM_NONE &&
+                   lastSosAlertSource != source &&
+                   lastSosAlertName.equalsIgnoreCase(name) &&
+                   millis() - lastSosAlertMs < CROSS_PATH_DUPLICATE_WINDOW_MS;
+  if (duplicate) {
+    // Paired up: a third copy (a new SOS) alerts again.
+    lastSosAlertSource = SOS_FROM_NONE;
+    lastSosAlertName = "";
+    return true;
+  }
+  lastSosAlertName = name;
+  lastSosAlertSource = source;
+  lastSosAlertMs = millis();
+  return false;
+}
+
+// Shows an SOS the guide's phone received over the internet: same banner
+// and buzz as a LoRa SOS, but not forwarded back to the phone (it came from
+// there) and not sent out over LoRa.
+void showPhoneSosAlert() {
+  String name = pendingAlertName;
+  name.trim();
+  if (isCrossPathDuplicate(name, SOS_FROM_PHONE)) {
+    Serial.printf("Internet SOS from %s already shown via LoRa - ignored.\n",
+                  name.c_str());
+    return;
+  }
+  lastRelayHikerName = name;
+  lastRelayReason = pendingAlertReason;
+  lastRelayHasFix = pendingAlertHasFix;
+  lastRelayLat = pendingAlertLat;
+  lastRelayLng = pendingAlertLng;
+  sosBannerUntilMs = millis() + sosBannerDurationMs;
+  updateDisplay();
+  Serial.printf("SOS alert from phone: %s (%s)\n", name.c_str(),
+                pendingAlertReason.c_str());
+  buzzSOS();
 }
 
 // Redraws the whole screen from current state. Called on every state change
@@ -330,7 +462,7 @@ void updateDisplay() {
             ? String(lastRelayLat, 5) + "," + String(lastRelayLng, 5)
             : "Location: no GPS fix yet");
 
-    display.drawString(0, 52, "via LoRa - no signal");
+    display.drawString(0, 52, "Check the app");
 
     display.display();
     return;
@@ -492,6 +624,16 @@ class SosCallbacks : public BLECharacteristicCallbacks {
     pendingSosHasFix = hasFix;
     pendingSosReason = reason;
     sosPending = true;
+
+    // Remember this fresh location too, for a later press of the button.
+    if (hasFix && !(lat == 0 && lng == 0)) {
+      phoneLat = lat;
+      phoneLng = lng;
+      phoneLocationAtMs = millis();
+      phoneLocationFromThisBoot = true;
+      hasPhoneLocation = true;
+      phoneLocationDirty = true;
+    }
   }
 };
 
@@ -531,6 +673,55 @@ class StopAckCallbacks : public BLECharacteristicCallbacks {
     Serial.printf("Stop acknowledgment from phone app for: %s\n",
                   pendingStopAckName.c_str());
     stopAckPending = true;
+  }
+};
+
+class PhoneInfoCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    // "N|<name>" or "L|<lat>|<lng>" — see PHONE_INFO_CHAR_UUID.
+    String value = String(characteristic->getValue().c_str());
+    if (value.startsWith("N|")) {
+      String name = value.substring(2);
+      name.trim();
+      if (name.length() == 0) return;
+      if (name != ownerName) ownerNameDirty = true;
+      ownerName = name;
+      Serial.printf("Owner name from phone: %s\n", ownerName.c_str());
+    } else if (value.startsWith("L|")) {
+      int sep = value.indexOf('|', 2);
+      if (sep == -1) return;
+      double lat = value.substring(2, sep).toDouble();
+      double lng = value.substring(sep + 1).toDouble();
+      // toDouble() gives 0 for garbage; 0,0 is never a real hiking spot.
+      if (lat == 0 && lng == 0) return;
+      phoneLat = lat;
+      phoneLng = lng;
+      phoneLocationAtMs = millis();
+      phoneLocationFromThisBoot = true;
+      hasPhoneLocation = true;
+      phoneLocationDirty = true;
+    }
+  }
+};
+
+class SosAlertCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    // "ALERT|<name>|<hasFix 0/1>|<lat>|<lng>|<reason>" — reason may itself
+    // contain '|', so it's everything after the fifth separator. Shown from
+    // loop() (see showPhoneSosAlert), not from this BLE task.
+    String value = String(characteristic->getValue().c_str());
+    if (!value.startsWith("ALERT|")) return;
+    int p1 = value.indexOf('|', 6);
+    int p2 = p1 == -1 ? -1 : value.indexOf('|', p1 + 1);
+    int p3 = p2 == -1 ? -1 : value.indexOf('|', p2 + 1);
+    int p4 = p3 == -1 ? -1 : value.indexOf('|', p3 + 1);
+    if (p4 == -1) return;
+    pendingAlertName = value.substring(6, p1);
+    pendingAlertHasFix = value.substring(p1 + 1, p2) == "1";
+    pendingAlertLat = value.substring(p2 + 1, p3).toDouble();
+    pendingAlertLng = value.substring(p3 + 1, p4).toDouble();
+    pendingAlertReason = value.substring(p4 + 1);
+    alertPending = true;
   }
 };
 
@@ -594,6 +785,14 @@ void handleReceivedLoraSosPacket(const String &packet, int16_t rssi) {
   int p3 = p2 == -1 ? -1 : packet.indexOf('|', p2 + 1);
   if (p1 == -1 || p2 == -1 || p3 == -1) return;
   int p4 = packet.indexOf('|', p3 + 1);
+
+  String senderName = packet.substring(4, p1);
+  senderName.trim();
+  if (isCrossPathDuplicate(senderName, SOS_FROM_LORA)) {
+    Serial.printf("LoRa: SOS from %s already shown via the internet - ignored (RSSI %d)\n",
+                  senderName.c_str(), rssi);
+    return;
+  }
 
   lastRelayHikerName = packet.substring(4, p1);
   String fixStr = packet.substring(p1 + 1, p2);
@@ -761,7 +960,10 @@ void setupBle() {
   BLEServer *server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
-  BLEService *service = server->createService(SERVICE_UUID);
+  // The default of 15 handles is too few for 12 characteristics (each takes
+  // 2, or 3 with a notify descriptor) — past it, characteristics silently
+  // fail to appear and the app never finds them.
+  BLEService *service = server->createService(BLEUUID(SERVICE_UUID), 48);
 
   locationCharacteristic = service->createCharacteristic(
       LOCATION_CHAR_UUID,
@@ -799,6 +1001,19 @@ void setupBle() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   stopAckRelayCharacteristic->addDescriptor(new BLE2902());
 
+  BLECharacteristic *phoneInfoCharacteristic = service->createCharacteristic(
+      PHONE_INFO_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE);
+  phoneInfoCharacteristic->setCallbacks(new PhoneInfoCallbacks());
+
+  BLECharacteristic *sosAlertCharacteristic = service->createCharacteristic(
+      SOS_ALERT_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE);
+  sosAlertCharacteristic->setCallbacks(new SosAlertCallbacks());
+
+  sosButtonCharacteristic = service->createCharacteristic(
+      SOS_BUTTON_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  sosButtonCharacteristic->addDescriptor(new BLE2902());
+
   service->start();
 
   BLEAdvertising *advertising = BLEDevice::getAdvertising();
@@ -831,6 +1046,44 @@ void setupLora() {
   startLoraRx();
 }
 
+// The last name/location the phone sent, so they survive a restart.
+void loadPhoneInfo() {
+  phoneInfoStore.begin("phoneinfo", true);
+  ownerName = phoneInfoStore.getString("name", "");
+  hasPhoneLocation = phoneInfoStore.getBool("hasLoc", false);
+  phoneLat = phoneInfoStore.getDouble("lat", 0);
+  phoneLng = phoneInfoStore.getDouble("lng", 0);
+  phoneInfoStore.end();
+  Serial.printf("[boot] Saved phone info: name=%s, location=%s %.6f,%.6f\n",
+                ownerName.length() > 0 ? ownerName.c_str() : "(none)",
+                hasPhoneLocation ? "yes" : "no", phoneLat, phoneLng);
+}
+
+// Called from loop(), not the BLE callback, so flash writes never stall BLE.
+// The name is saved at once; the location at most every couple of minutes.
+void savePhoneInfoIfNeeded() {
+  bool saveName = ownerNameDirty;
+  bool saveLocation =
+      phoneLocationDirty &&
+      (phoneLocationSavedAtMs == 0 ||
+       millis() - phoneLocationSavedAtMs >= phoneLocationSaveIntervalMs);
+  if (!saveName && !saveLocation) return;
+
+  phoneInfoStore.begin("phoneinfo", false);
+  if (saveName) {
+    ownerNameDirty = false;
+    phoneInfoStore.putString("name", ownerName);
+  }
+  if (saveLocation) {
+    phoneLocationDirty = false;
+    phoneLocationSavedAtMs = millis();
+    phoneInfoStore.putBool("hasLoc", true);
+    phoneInfoStore.putDouble("lat", phoneLat);
+    phoneInfoStore.putDouble("lng", phoneLng);
+  }
+  phoneInfoStore.end();
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
@@ -849,6 +1102,8 @@ void setup() {
   Serial.println("[boot] Display ready");
   setupGnss();
   Serial.println("[boot] GNSS ready");
+  // Before BLE starts, so a phone write can't race the values from flash.
+  loadPhoneInfo();
   setupBle();
   Serial.println("[boot] BLE ready");
   setupLora();
@@ -882,6 +1137,8 @@ void setup() {
 }
 
 void loop() {
+  savePhoneInfoIfNeeded();
+
   // Debounce the external SOS button and trigger once on its press edge.
   bool buttonPressed = digitalRead(SOS_BUTTON_PIN) == LOW;
   if (buttonPressed != sosButtonWasPressed) {
@@ -992,6 +1249,11 @@ void loop() {
     Radio.Sleep();
     Radio.Send((uint8_t *)loraTxBuffer, strlen(loraTxBuffer));
     radioState = RADIO_TX;
+  }
+
+  if (alertPending) {
+    alertPending = false;
+    showPhoneSosAlert();
   }
 
   updateBuzzer();

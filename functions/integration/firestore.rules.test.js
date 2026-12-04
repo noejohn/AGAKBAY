@@ -237,9 +237,28 @@ describe("hike_rooms — rooms and participants", () => {
     await assertFails(getDoc(doc(asSignedOut(), "hike_rooms/room-1")));
   });
 
+  // Room creation must name an active barangay whose stored name matches
+  // exactly (see the hike_rooms create rule), as the app's createRoom does.
+  const activeBarangay = {
+    "barangays/brgy-1": { name: "Barangay Uno", active: true },
+  };
+
   test("a guide can create a room they own", async () => {
+    await seed(activeBarangay);
     await assertSucceeds(setDoc(doc(asGuide(), "hike_rooms/new-room"), {
       guideId: "guide-1", status: "waiting",
+      barangayId: "brgy-1", barangayName: "Barangay Uno",
+    }));
+  });
+
+  test("a guide CANNOT create a room without a valid barangay", async () => {
+    await seed(activeBarangay);
+    await assertFails(setDoc(doc(asGuide(), "hike_rooms/no-brgy"), {
+      guideId: "guide-1", status: "waiting",
+    }));
+    await assertFails(setDoc(doc(asGuide(), "hike_rooms/wrong-name"), {
+      guideId: "guide-1", status: "waiting",
+      barangayId: "brgy-1", barangayName: "Some Other Name",
     }));
   });
 
@@ -532,12 +551,16 @@ describe("hike_rooms — rooms and participants", () => {
   // Mirrors HikeRoomService.createRoom: room, guide participant record and
   // the guide's room pointer in one batch (guide has no safety details).
   test("a guide can still create a room through the app's full createRoom flow", async () => {
-    await seed({ "users/guide-1": { accountType: "tour_guide" } });
+    await seed({
+      "users/guide-1": { accountType: "tour_guide" },
+      "barangays/brgy-1": { name: "Barangay Uno", active: true },
+    });
     const db = asGuide();
     const batch = writeBatch(db);
     batch.set(doc(db, "hike_rooms/new-room"), {
       roomCode: "123456", guideId: "guide-1", status: "waiting",
       mountainName: "Mount Apo", createdAt: serverTimestamp(),
+      barangayId: "brgy-1", barangayName: "Barangay Uno",
     });
     batch.set(doc(db, "hike_rooms/new-room/participants/guide-1"), {
       userId: "guide-1", name: "Gina", role: "tour_guide",

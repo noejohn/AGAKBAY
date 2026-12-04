@@ -7,6 +7,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart' as ll;
 import 'package:tunga/services/heltec_ble_service.dart';
 import 'package:tunga/services/hike_room_service.dart';
+import 'package:tunga/services/sos_alert_dedup.dart';
 import 'package:tunga/widgets/offline_map_widget.dart';
 import 'package:tunga/widgets/incident_report_prompt.dart';
 import 'package:tunga/widgets/sos_reason_picker.dart';
@@ -45,6 +46,8 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
 
   Timer? _heartbeatTimer;
   String? _heartbeatRoomId;
+  StreamSubscription<List<RoomSosEvent>>? _sosAlertSubscription;
+  String? _sosAlertRoomId;
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
 
   bool get _isGuide => _accountType == 'tour_guide';
@@ -85,12 +88,15 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
     };
 
     ble.addListener(_bleListener!);
+    ble.addButtonSosHandler(_onDeviceSosButton);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _heartbeatTimer?.cancel();
+    _sosAlertSubscription?.cancel();
+    HeltecBleService.instance.removeButtonSosHandler(_onDeviceSosButton);
     HeltecBleService.instance.removeListener(_bleListener!);
     _locationSubscription?.cancel();
     _codeController.dispose();
@@ -141,6 +147,108 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
     _heartbeatRoomId = null;
   }
 
+  /// The device's physical SOS button was pressed (it already went out
+  /// over LoRa) — send it over the internet too. Hiking Mode, when open on
+  /// top of this screen, gets the press first.
+  bool _onDeviceSosButton() {
+    final room = _room;
+    if (!mounted || room == null || room.status != HikeRoomStatus.active) {
+      return false;
+    }
+    if (!_submitting) unawaited(_sendSos(room.id, fromDeviceButton: true));
+    return true;
+  }
+
+  /// Guide only: pops up an SOS that arrives over the internet and makes
+  /// the guide's device beep for it, so the guide is alerted even when the
+  /// hiker is too far away for LoRa. Hiking Mode does the same; whichever
+  /// screen sees the SOS first is the only one to alert (SosAlertDedup).
+  void _ensureSosAlertWatch(HikeRoom room) {
+    if (!_isGuide || room.status != HikeRoomStatus.active) {
+      _stopSosAlertWatch();
+      return;
+    }
+    if (_sosAlertRoomId == room.id) return;
+    _stopSosAlertWatch();
+    _sosAlertRoomId = room.id;
+    _sosAlertSubscription = _service
+        .watchSosEvents(room.id)
+        .listen(
+          _onRoomSosEvents,
+          onError: (Object error) =>
+              debugPrint('Could not watch SOS alerts: $error'),
+        );
+  }
+
+  void _stopSosAlertWatch() {
+    _sosAlertSubscription?.cancel();
+    _sosAlertSubscription = null;
+    _sosAlertRoomId = null;
+  }
+
+  void _onRoomSosEvents(List<RoomSosEvent> events) {
+    for (final event in events) {
+      if (!isFreshIncomingRoomSos(event)) continue;
+      if (!SosAlertDedup.instance.claimInternet(event.id, event.senderName)) {
+        continue;
+      }
+      unawaited(
+        HeltecBleService.instance.sendSosAlert(
+          hikerName: event.senderName,
+          reason: event.reason,
+          latitude: event.latitude,
+          longitude: event.longitude,
+        ),
+      );
+      unawaited(_showIncomingSosAlert(event));
+    }
+  }
+
+  Future<void> _showIncomingSosAlert(RoomSosEvent event) async {
+    await HapticFeedback.heavyImpact();
+    if (!mounted) return;
+    final acknowledge = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: const Icon(Icons.sos_rounded, color: Colors.redAccent, size: 40),
+        title: Text('SOS: ${event.senderName}'),
+        content: Text(
+          '${event.reason == null ? 'Needs help' : 'Reason: ${event.reason}'}\n'
+          'Lat ${event.latitude.toStringAsFixed(6)}, '
+          'Lng ${event.longitude.toStringAsFixed(6)}\n\n'
+          'Tap Acknowledge once you are responding.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Later'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            icon: const Icon(Icons.done_all_rounded),
+            label: const Text('Acknowledge'),
+          ),
+        ],
+      ),
+    );
+    if (acknowledge != true || !mounted) return;
+    final room = _room;
+    if (room == null) return;
+    HeltecBleService.instance.acknowledgeRelaySos(senderName: event.senderName);
+    try {
+      await _service.acknowledgeSos(room.id, event.id);
+      if (!mounted) return;
+      await offerIncidentReportAfterSosAcknowledged(
+        context,
+        room: room,
+        event: event,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      _message(error.toString());
+    }
+  }
+
   Future<void> _load() async {
     try {
       final profile = await _service.getCurrentUserProfile();
@@ -152,6 +260,9 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
         _room = room;
         _loading = false;
       });
+      // Same name the server puts on an internet SOS, so the device's
+      // button SOS and the internet copy are recognised as one SOS.
+      HeltecBleService.instance.updateOwnerName(_displayName);
     } catch (error) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -323,6 +434,11 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
     // don't start a stream nobody will ever stop.
     if (_activeRoomId != roomId) return;
 
+    HeltecBleService.instance.updatePhoneLocation(
+      initialPosition.latitude,
+      initialPosition.longitude,
+    );
+
     // Not awaited: a Firestore write only completes on server
     // acknowledgement, which with no signal would keep the live stream
     // below from ever starting. Offline writes still queue and sync later.
@@ -346,6 +462,11 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
     _locationSubscription =
         Geolocator.getPositionStream(locationSettings: locationSettings).listen(
           (position) async {
+            // Throttled inside the service — at most every 20 seconds.
+            HeltecBleService.instance.updatePhoneLocation(
+              position.latitude,
+              position.longitude,
+            );
             try {
               await _service.updateCurrentParticipantLocation(
                 roomId,
@@ -369,9 +490,19 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
   /// the same time — never one after the other, since on a weak mountain
   /// signal the internet attempt can hang for over a minute and the
   /// offline LoRa SOS must never wait behind it.
-  Future<void> _sendSos(String roomId) async {
-    final reason = await showSosReasonPicker(context);
+  ///
+  /// [fromDeviceButton]: the SOS button on the device was pressed. The
+  /// device already sent it over LoRa, so this only sends it over the
+  /// internet, with no reason picker (the hiker may not be holding the
+  /// phone).
+  ///
+  /// The hiker is only told the SOS was sent — not which way it went.
+  Future<void> _sendSos(String roomId, {bool fromDeviceButton = false}) async {
+    final reason = fromDeviceButton
+        ? HeltecBleService.buttonSosReason
+        : await showSosReasonPicker(context);
     if (reason == null || !mounted) return;
+    if (fromDeviceButton) unawaited(HapticFeedback.heavyImpact());
     await _run(() async {
       // The Heltec's own onboard GPS module is unreliable on the current
       // hardware, so the phone's GPS supplies the coordinates for both
@@ -399,6 +530,8 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
       }
 
       Future<bool> sendByDevice() async {
+        // A device-button SOS is already on its way over LoRa.
+        if (fromDeviceButton) return true;
         if (!ble.isConnected) return false;
         final sent = await ble.sendSos(
           hikerName: _displayName,
@@ -406,11 +539,9 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
           longitude: position.longitude,
           reason: reason,
         );
-        if (sent) {
-          _message(
-            'SOS ($reason) sent over the device. Still trying the internet...',
-          );
-        }
+        // Tell the hiker right away — the internet attempt may still be
+        // stuck on a weak signal.
+        if (sent) _message('SOS ($reason) sent.');
         return sent;
       }
 
@@ -427,20 +558,8 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
       final byInternet = results[0];
       final byDevice = results[1];
 
-      if (byInternet && byDevice) {
-        _message('SOS ($reason) sent through the internet and your device.');
-      } else if (byInternet) {
-        _message(
-          ble.isConnected
-              ? 'SOS ($reason) sent through the internet. The device could not send it.'
-              : 'SOS ($reason) sent through the internet.',
-        );
-      } else if (byDevice) {
-        _message(
-          internetTimedOut
-              ? 'SOS ($reason) sent over the device. Weak signal — the internet could not confirm it yet.'
-              : 'SOS ($reason) sent over the device — no internet needed.',
-        );
+      if (byInternet || byDevice) {
+        _message('SOS ($reason) sent.');
       } else if (internetTimedOut) {
         throw StateError(
           'Weak signal — SOS not confirmed. Connect your Heltec device so SOS also works with no signal.',
@@ -501,10 +620,12 @@ class _HikeRoomScreenState extends State<HikeRoomScreen>
                 final room = snapshot.data;
                 if (room == null || room.status == HikeRoomStatus.ended) {
                   _stopHeartbeat();
+                  _stopSosAlertWatch();
                   return const Center(child: Text('This room has ended.'));
                 }
                 _room = room;
                 _ensureHeartbeat(room);
+                _ensureSosAlertWatch(room);
                 if (_isGuide) {
                   // Blocks leaving this screen (AppBar back, system back
                   // gesture/button) while a hike is active without first
@@ -1017,7 +1138,11 @@ class _SharedRouteMap extends StatelessWidget {
               final offlineSosMarkers = <fm.Marker>[
                 // No GPS fix yet on the sender's device means lat/lon are
                 // meaningless placeholders — don't plot a pin at all.
-                if (ble.lastRelayHasFix && relayLat != null && relayLon != null)
+                // Gone once the guide acknowledges it.
+                if (ble.lastRelayHasFix &&
+                    !ble.lastRelayAcknowledged &&
+                    relayLat != null &&
+                    relayLon != null)
                   fm.Marker(
                     point: ll.LatLng(relayLat, relayLon),
                     width: 42,
@@ -1183,7 +1308,8 @@ class _OfflineSosRelayCard extends StatelessWidget {
         final lat = ble.lastRelayLatitude;
         final lon = ble.lastRelayLongitude;
         final at = ble.lastRelayAt;
-        if (name == null) {
+        // Already in the SOS list above — it arrived over the internet too.
+        if (name == null || ble.lastRelayAlreadyAlerted) {
           return const SizedBox.shrink();
         }
         final minutesAgo = at == null
@@ -1191,31 +1317,43 @@ class _OfflineSosRelayCard extends StatelessWidget {
             : DateTime.now().difference(at).inMinutes;
         final hasFix = ble.lastRelayHasFix && lat != null && lon != null;
         final reason = ble.lastRelayReason;
+        final acknowledged = ble.lastRelayAcknowledged;
         return Padding(
           padding: const EdgeInsets.only(top: 10),
           child: Card(
-            color: Colors.red.withValues(alpha: 0.18),
+            color: acknowledged
+                ? Colors.green.withValues(alpha: 0.12)
+                : Colors.red.withValues(alpha: 0.18),
             child: ListTile(
-              leading: const Icon(Icons.sos_rounded, color: Colors.redAccent),
-              title: Text('$name sent SOS — Offline (LoRa relay)'),
+              leading: Icon(
+                acknowledged ? Icons.done_all_rounded : Icons.sos_rounded,
+                color: acknowledged ? Colors.greenAccent : Colors.redAccent,
+              ),
+              title: Text('$name sent SOS'),
               subtitle: Text(
                 '${reason == null ? '' : 'Reason: $reason\n'}'
-                '${hasFix ? '${lat.toStringAsFixed(6)}, ${lon.toStringAsFixed(6)}' : 'Location unavailable — sender device had no GPS fix yet'}\n'
-                '${minutesAgo == null ? 'Just now' : '$minutesAgo min ago'} • no internet used',
+                '${hasFix ? '${lat.toStringAsFixed(6)}, ${lon.toStringAsFixed(6)}' : 'Location unavailable'}\n'
+                '${minutesAgo == null ? 'Just now' : '$minutesAgo min ago'}'
+                '${acknowledged ? ' · Acknowledged' : ''}',
               ),
               isThreeLine: true,
-              trailing: isGuide && isIncidentReportWorthySos(reason)
+              trailing: isGuide && !acknowledged
                   ? FilledButton(
-                      onPressed: () => offerIncidentReportForOfflineSos(
-                        context,
-                        room: room,
-                        senderName: name,
-                        reason: reason,
-                        latitude: hasFix ? lat : null,
-                        longitude: hasFix ? lon : null,
-                        receivedAt: at,
-                      ),
-                      child: const Text('Acknowledge & report'),
+                      onPressed: () async {
+                        // Removes the map pin; Lost/Accident etc. then
+                        // offer an incident report as before.
+                        ble.acknowledgeRelaySos();
+                        await offerIncidentReportForOfflineSos(
+                          context,
+                          room: room,
+                          senderName: name,
+                          reason: reason,
+                          latitude: hasFix ? lat : null,
+                          longitude: hasFix ? lon : null,
+                          receivedAt: at,
+                        );
+                      },
+                      child: const Text('Acknowledge'),
                     )
                   : null,
             ),
@@ -1544,6 +1682,10 @@ class _SosList extends StatelessWidget {
                         ? const Text('PENDING')
                         : FilledButton(
                             onPressed: () async {
+                              // The same SOS heard over LoRa loses its pin too.
+                              HeltecBleService.instance.acknowledgeRelaySos(
+                                senderName: event.senderName,
+                              );
                               try {
                                 await service.acknowledgeSos(room.id, event.id);
                                 if (context.mounted) {
