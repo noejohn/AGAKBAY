@@ -27,17 +27,46 @@ class OfflineMapService {
   late Directory _offlineMapDir;
   bool _isInitialized = false;
 
-  static Future<Directory> getTileCacheDirectory() async {
-    final cacheDir = await getApplicationCacheDirectory();
-    final legacy = Directory('${cacheDir.path}/$_legacyCacheDirName');
-    if (await legacy.exists()) {
-      try {
+  static Future<Directory>? _tileDirectoryFuture;
+
+  /// Where downloaded tiles live.
+  ///
+  /// Uses the app *support* directory, not the cache directory: Android
+  /// treats the cache directory as disposable and wipes it when storage runs
+  /// low or the user taps "Clear cache", which made every hike re-download
+  /// a mountain that was already saved. Tiles from the old cache location
+  /// are moved over once, so nothing already downloaded is lost.
+  static Future<Directory> getTileCacheDirectory() {
+    return _tileDirectoryFuture ??= _resolveTileDirectory();
+  }
+
+  @visibleForTesting
+  static void resetTileDirectoryForTesting() {
+    _tileDirectoryFuture = null;
+  }
+
+  static Future<Directory> _resolveTileDirectory() async {
+    final supportDir = await getApplicationSupportDirectory();
+    final tileDir = Directory('${supportDir.path}/$_cacheDirName');
+
+    try {
+      final cacheDir = await getApplicationCacheDirectory();
+
+      final legacy = Directory('${cacheDir.path}/$_legacyCacheDirName');
+      if (await legacy.exists()) {
         await legacy.delete(recursive: true);
-      } catch (e) {
-        debugPrint('Could not remove legacy tile cache: $e');
       }
+
+      final oldTileDir = Directory('${cacheDir.path}/$_cacheDirName');
+      if (await oldTileDir.exists() && !await tileDir.exists()) {
+        await supportDir.create(recursive: true);
+        await oldTileDir.rename(tileDir.path);
+      }
+    } catch (e) {
+      debugPrint('Could not migrate old tile cache: $e');
     }
-    return Directory('${cacheDir.path}/$_cacheDirName');
+
+    return tileDir;
   }
 
   static String tilePath(String cacheDirectoryPath, int x, int y, int z) {
@@ -90,22 +119,61 @@ class OfflineMapService {
     }
   }
 
-  /// Pre-download map tiles for offline use.
+  /// Tiles covering [areas] at [zoomLevels] that are not on disk yet, in
+  /// zoom-priority order and without duplicates (areas may overlap).
   ///
-  /// [bounds] should be a map with keys: 'minLat', 'maxLat', 'minLng', 'maxLng'
+  /// Each area is a map with keys 'minLat', 'maxLat', 'minLng', 'maxLng'.
+  /// Each returned tile is a map with keys 'x', 'y', 'z'.
+  Future<List<Map<String, int>>> findMissingTiles({
+    required List<Map<String, double>> areas,
+    required List<int> zoomLevels,
+  }) async {
+    if (!_isInitialized) await initialize();
+
+    final seen = <String>{};
+    final missing = <Map<String, int>>[];
+    for (final z in zoomLevels) {
+      for (final area in areas) {
+        final tiles = _getTilesForBounds(
+          area['minLat']!,
+          area['maxLat']!,
+          area['minLng']!,
+          area['maxLng']!,
+          z,
+        );
+        for (final tile in tiles) {
+          final x = tile['x']!;
+          final y = tile['y']!;
+          if (!seen.add('$z/$x/$y')) continue;
+          if (await File(tilePath(_offlineMapDir.path, x, y, z)).exists()) {
+            continue;
+          }
+          missing.add({'x': x, 'y': y, 'z': z});
+        }
+      }
+    }
+    return missing;
+  }
+
+  /// Pre-download map tiles for offline use. Only tiles that are not already
+  /// saved are requested, so a mountain that was fully downloaded before
+  /// costs no network traffic at all.
+  ///
+  /// [areas] — bounding boxes with keys 'minLat', 'maxLat', 'minLng', 'maxLng'.
   /// [zoomLevels] list of zoom levels to cache, in priority order — earlier
   /// entries finish first. Callers racing a timeout (e.g. a loading screen
   /// at the trailhead) should put the zoom level they'll actually display
   /// first, since a cutoff partway through would otherwise leave whichever
   /// level was queued last with nothing cached at all.
+  /// [missingTiles] — pass the result of [findMissingTiles] to skip scanning
+  /// the disk a second time.
   ///
-  /// Downloads within each zoom level run [concurrency] at a time rather
-  /// than one by one — sequential downloads of a multi-hundred-tile area
-  /// can easily blow past a caller's timeout before finishing even the
-  /// first zoom level.
+  /// [onProgress] reports (newly downloaded, tiles that were missing).
+  /// Returns the number of tiles newly downloaded.
   Future<int> preCacheTiles({
-    required Map<String, double> bounds,
+    required List<Map<String, double>> areas,
     required List<int> zoomLevels,
+    List<Map<String, int>>? missingTiles,
     void Function(int downloaded, int total)? onProgress,
     // OSM's volunteer servers forbid heavy bulk downloading; keep this low.
     int concurrency = 2,
@@ -113,34 +181,26 @@ class OfflineMapService {
     if (!_isInitialized) await initialize();
 
     int totalDownloaded = 0;
-    int totalTiles = 0;
 
     try {
-      for (final z in zoomLevels) {
-        final tiles = _getTilesForBounds(
-          bounds['minLat']!,
-          bounds['maxLat']!,
-          bounds['minLng']!,
-          bounds['maxLng']!,
-          z,
+      final tiles =
+          missingTiles ??
+          await findMissingTiles(areas: areas, zoomLevels: zoomLevels);
+      final totalTiles = tiles.length;
+
+      for (var i = 0; i < tiles.length; i += concurrency) {
+        final batch = tiles.skip(i).take(concurrency);
+        await Future.wait(
+          batch.map((tile) async {
+            try {
+              await getTile(tile['x']!, tile['y']!, tile['z']!);
+              totalDownloaded++;
+              onProgress?.call(totalDownloaded, totalTiles);
+            } catch (e) {
+              debugPrint('Failed to cache tile: $e');
+            }
+          }),
         );
-
-        totalTiles += tiles.length;
-
-        for (var i = 0; i < tiles.length; i += concurrency) {
-          final batch = tiles.skip(i).take(concurrency);
-          await Future.wait(
-            batch.map((tile) async {
-              try {
-                await getTile(tile['x']!, tile['y']!, z);
-                totalDownloaded++;
-                onProgress?.call(totalDownloaded, totalTiles);
-              } catch (e) {
-                debugPrint('Failed to cache tile: $e');
-              }
-            }),
-          );
-        }
       }
     } catch (e) {
       debugPrint('Error pre-caching tiles: $e');

@@ -13895,6 +13895,10 @@ class _HikingModeScreenState extends State<_HikingModeScreen> {
   late List<_HikeCheckpoint> _checkpoints;
   OfflineActivity? _offlineActivity;
   List<LatLng> _plannedRoutePoints = <LatLng>[];
+  // The mountain's own trail (GPX/community), before the walking connector
+  // from the hiker's live start position is merged in. Offline tiles are
+  // keyed off this so the same mountain always maps to the same tile set.
+  List<LatLng> _offlineMapTrailPoints = const <LatLng>[];
   List<double> _routeProgressMeters = <double>[];
   double _routeTotalMeters = 0;
   int _activeRouteIndex = 0;
@@ -14580,35 +14584,73 @@ class _HikingModeScreenState extends State<_HikingModeScreen> {
     });
   }
 
-  // Best-effort: downloads offline map tiles for the resolved route while
-  // the hiker still has signal at the trailhead, so OfflineMapWidget has
-  // real tiles cached before they hike into a dead zone. Bounded by a
-  // timeout rather than connectivity checks, since a "has connection" flag
-  // doesn't guarantee it's fast enough to finish — either way, hiking mode
-  // proceeds afterward regardless of how many tiles actually downloaded.
+  // Best-effort: downloads offline map tiles for the route while the hiker
+  // still has signal at the trailhead, so OfflineMapWidget has real tiles
+  // cached before they hike into a dead zone.
+  //
+  // Only tiles not already on disk are downloaded — hiking a mountain that
+  // was saved before skips this step entirely. The wait is bounded by a
+  // timeout; anything unfinished keeps downloading in the background (Dart
+  // doesn't cancel the future) and whatever is still missing is picked up
+  // on the next hike. Hiking mode proceeds either way.
   Future<void> _preCacheOfflineMapTiles(LatLng start) async {
-    final points = <LatLng>[start, ?_hikeTarget, ..._plannedRoutePoints];
+    // Zoom 15 first — that's what OfflineMapWidget actually displays (see
+    // initialZoom below); if the timeout cuts this off partway through, the
+    // level that matters is still done.
+    const zoomLevels = [15, 14, 16, 13];
+    final areas = <Map<String, double>>[];
+    if (_offlineMapTrailPoints.length >= 2) {
+      // Known trail: a fixed area per mountain, so it's downloaded once.
+      areas.add(_offlineCacheBounds(_offlineMapTrailPoints));
+      // Plus the stretch from wherever the hiker is standing to the trail;
+      // usually already inside the trail area, so this adds nothing.
+      final trailStart = _offlineMapTrailPoints.first;
+      areas.add(_offlineCacheBounds(<LatLng>[start, trailStart]));
+    } else {
+      areas.add(
+        _offlineCacheBounds(<LatLng>[start, ?_hikeTarget, ..._plannedRoutePoints]),
+      );
+    }
+
     if (!mounted) {
       return;
     }
     setState(() {
-      _initializingStatusMessage = 'Downloading offline map data...';
+      _initializingStatusMessage = 'Checking offline map...';
     });
+
+    var waiting = true;
     try {
-      await _offlineMapService
-          .preCacheTiles(
-            // Zoom 15 first — that's what OfflineMapWidget actually
-            // displays (see initialZoom below); if the timeout cuts this
-            // off partway through, the level that matters is still done.
-            bounds: _offlineCacheBounds(points),
-            zoomLevels: const [15, 14, 16, 13],
-          )
-          .timeout(const Duration(seconds: 30));
+      final missing = await _offlineMapService.findMissingTiles(
+        areas: areas,
+        zoomLevels: zoomLevels,
+      );
+      if (missing.isNotEmpty && mounted) {
+        setState(() {
+          _initializingStatusMessage =
+              'Downloading offline map (0/${missing.length})...';
+        });
+        await _offlineMapService
+            .preCacheTiles(
+              areas: areas,
+              zoomLevels: zoomLevels,
+              missingTiles: missing,
+              onProgress: (downloaded, total) {
+                if (!waiting || !mounted) return;
+                setState(() {
+                  _initializingStatusMessage =
+                      'Downloading offline map ($downloaded/$total)...';
+                });
+              },
+            )
+            .timeout(const Duration(seconds: 30));
+      }
     } catch (_) {
       // Slow/absent connection just means fewer tiles get cached ahead of
       // time — OfflineMapWidget already falls back gracefully to blank
       // tiles for anything not cached, so this never blocks the hike.
     }
+    waiting = false;
     if (!mounted) {
       return;
     }
@@ -14687,11 +14729,13 @@ class _HikingModeScreenState extends State<_HikingModeScreen> {
               communityTrail.status == 'provisional') &&
           communityTrail.points.length >= 2) {
         _initializeFromCommunityTrail(communityTrail);
+        _offlineMapTrailPoints = List.of(_plannedRoutePoints);
         await _connectStartToGpxTrail(startPoint);
       } else {
         final gpxTrail = await _loadGpxTrailForMountain();
         if (gpxTrail != null && gpxTrail.points.length >= 2) {
           _initializeFromGpxTrail(gpxTrail);
+          _offlineMapTrailPoints = List.of(_plannedRoutePoints);
           await _connectStartToGpxTrail(startPoint);
         } else {
           final targetResolution = await _resolveHikeTarget();
